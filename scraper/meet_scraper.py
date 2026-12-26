@@ -87,10 +87,22 @@ def build_results_url(start_date, end_date):
 MEET_LEVEL_COL = "Meet Level"
 MEET_RESULTS_COL = "Meet Results"
 
+# USAW's tables are built from <div>s with ARIA roles, not <table>/<tr>/<td> (changed in December 2026).
+# The meet list and each meet's results page use the same markup.
+MEET_ROW = ".row-clickable"
+HEADER_CELL = "[role=columnheader]"
+ROW_CELL = "[role=cell]"
+RESULT_ROW = "[role=row]:has([role=cell])"  # leaves out the header row
+
+# A meet's results table, in the order scrape_meets() maps the cells to our columns.
+RESULT_HEADERS = ["Meet", "Date", "Age Category", "Lifter", "Body Weight (Kg)",
+                  "Snatch Lift 1", "Snatch Lift 2", "Snatch Lift 3",
+                  "C&J Lift 1", "C&J Lift 2", "C&J Lift 3", "Best Snatch", "Best C&J", "Total"]
+
 
 def read_meet_list_headers(page):
     """The meet list table's column headers, e.g. ["Meet", "Level", "Date", "Results", "Actions"]."""
-    return [h.strip() for h in page.locator("table thead th").all_inner_texts()]
+    return [h.strip() for h in page.locator(HEADER_CELL).all_inner_texts()]
 
 
 def parse_meet_list_row(cells, headers):
@@ -242,8 +254,12 @@ def scrape_meets(code_file=None):
         # SCRAPING TIME
         all_data = []
 
+        # The list loads after the login finishes. A 3-month window always has meets, so no rows means
+        # the page failed to load or its layout changed: this raises instead of passing for an empty week.
+        page.wait_for_selector(MEET_ROW, timeout=60000)
+
         while True:
-            meet_rows = page.locator("tr.row-clickable")
+            meet_rows = page.locator(MEET_ROW)
             meet_count = meet_rows.count()
             print(f"Found {meet_count} rows")
 
@@ -262,19 +278,21 @@ def scrape_meets(code_file=None):
                 meet_page = None
                 try:
                     # select meet and name
-                    meet_rows = page.locator("tr.row-clickable")
+                    meet_rows = page.locator(MEET_ROW)
                     meet_row = meet_rows.nth(i)
                     meet_name = meet_row.inner_text().split("\n")[0]
-                    meet_info = parse_meet_list_row(meet_row.locator("td").all_inner_texts(), meet_list_headers)
+                    meet_info = parse_meet_list_row(meet_row.locator(ROW_CELL).all_inner_texts(), meet_list_headers)
                     print(f"Clicking meet: {meet_name} ({meet_info['Level'] or '?'}, {meet_info['Results']} results)")
 
                     # Click meet row and wait for new page
                     with page.context.expect_page() as new_page_info:
                         meet_row.click()
                     meet_page = new_page_info.value
-                    meet_page.wait_for_load_state("networkidle")
                     # wait for the results table to appear
-                    meet_page.wait_for_selector("table thead:has-text('Lifter')")
+                    meet_page.wait_for_selector(RESULT_ROW)
+                    result_headers = [h.strip() for h in meet_page.locator(HEADER_CELL).all_inner_texts()]
+                    if result_headers != RESULT_HEADERS:
+                        raise ValueError(f"unexpected results columns: {result_headers}")
 
                     # scrape all athlete rows
                     page_num = 1
@@ -284,10 +302,10 @@ def scrape_meets(code_file=None):
                         print(f"Processing page {page_num}")
 
                         # Wait for table to load
-                        meet_page.wait_for_selector("table tbody tr", timeout=10000)
+                        meet_page.wait_for_selector(RESULT_ROW, timeout=10000)
 
                         # each page
-                        athlete_rows = meet_page.locator("table tbody tr")
+                        athlete_rows = meet_page.locator(RESULT_ROW)
                         athlete_count = athlete_rows.count()
                         print(f"Found {athlete_count} athletes on page {page_num}")
 
@@ -298,11 +316,11 @@ def scrape_meets(code_file=None):
 
                         for j in range(athlete_count):
                             try:
-                                row_cells = meet_page.evaluate("""(index) => {
-                                    const row = document.querySelectorAll('table tbody tr')[index];
+                                row_cells = meet_page.evaluate("""([index, rowSelector, cellSelector]) => {
+                                    const row = document.querySelectorAll(rowSelector)[index];
                                     if (!row) return [];
-                                    return Array.from(row.querySelectorAll('td div')).map(d => d.textContent.trim());
-                                }""", j)
+                                    return Array.from(row.querySelectorAll(cellSelector)).map(d => d.textContent.trim());
+                                }""", [j, RESULT_ROW, ROW_CELL])
                                 all_data.append((row_cells, meet_info))
                             except Exception as e:
                                 print(f"Error getting row {j}: {e}")
@@ -320,11 +338,11 @@ def scrape_meets(code_file=None):
                         # previous page's rows lingering during the transition.
                         try:
                             meet_page.wait_for_function(
-                                """(oldFirstRowText) => {
-                                    const row = document.querySelector('table tbody tr');
-                                    return row && row.innerText.trim() !== oldFirstRowText;
+                                """([oldFirstRowText, rowSelector]) => {
+                                    const row = document.querySelector(rowSelector);
+                                    return row && row.innerText.trim() !== oldFirstRowText.trim();
                                 }""",
-                                arg=first_row_signature,
+                                arg=[first_row_signature, RESULT_ROW],
                                 timeout=10000
                             )
                             print("Page updated successfully")
@@ -362,11 +380,11 @@ def scrape_meets(code_file=None):
             # page's rows lingering during the transition.
             try:
                 page.wait_for_function(
-                    """(oldFirstRowText) => {
-                        const row = document.querySelector('tr.row-clickable');
-                        return row && row.innerText.trim() !== oldFirstRowText;
+                    """([oldFirstRowText, rowSelector]) => {
+                        const row = document.querySelector(rowSelector);
+                        return row && row.innerText.trim() !== oldFirstRowText.trim();
                     }""",
-                    arg=first_meet_signature,
+                    arg=[first_meet_signature, MEET_ROW],
                     timeout=10000
                 )
                 print("Page updated successfully")
@@ -375,6 +393,8 @@ def scrape_meets(code_file=None):
                 break
 
         print(f"Scraping complete. Preparing to process {len(all_data)} records...")
+        if not all_data:
+            raise RuntimeError("no results were read from any meet - has USAW's page layout changed?")
         # SCRAPING TIME
         # --------------------------
 
